@@ -117,6 +117,24 @@ function filtrarObjetosBusqueda($busqueda_usuario, $accion = null) {
 }
 
 /**
+ * ¿La descripción menciona el objeto/equipo buscado? (2026-12-02).
+ *
+ * Extraído de ordenarPorObjetoBuscado() para reutilizarlo en
+ * asegurarCandidatoObjeto(): mismo criterio en ambos (normalización
+ * plana + substring por token literal, sin sinónimos).
+ * Función pura (sin BD ni IA), para poder probarla en CLI.
+ */
+function descripcionMencionaObjeto($descripcion, array $objetos) {
+    if (empty($objetos)) return false;
+    if (!function_exists('normalizarTextoPlano')) return false;
+    $desc_norm = normalizarTextoPlano($descripcion ?? '');
+    foreach ($objetos as $token) {
+        if ($token !== '' && strpos($desc_norm, $token) !== false) return true;
+    }
+    return false;
+}
+
+/**
  * Regla fija del objeto (2026-12-02, caso L2-30/L17-20 para "calibración de cmm").
  *
  * El prompt con la línea del objeto no bastó: con el código nuevo ya
@@ -132,18 +150,43 @@ function filtrarObjetosBusqueda($busqueda_usuario, $accion = null) {
  */
 function ordenarPorObjetoBuscado(array $resultados, array $objetos) {
     if (empty($objetos) || empty($resultados)) return $resultados;
-    if (!function_exists('normalizarTextoPlano')) return $resultados;
     $con = [];
     $sin = [];
     foreach ($resultados as $fila) {
-        $desc_norm = normalizarTextoPlano($fila['descripcion'] ?? '');
-        $menciona = false;
-        foreach ($objetos as $token) {
-            if ($token !== '' && strpos($desc_norm, $token) !== false) { $menciona = true; break; }
-        }
-        if ($menciona) $con[] = $fila; else $sin[] = $fila;
+        if (descripcionMencionaObjeto($fila['descripcion'] ?? '', $objetos)) $con[] = $fila; else $sin[] = $fila;
     }
     return array_merge($con, $sin);
+}
+
+/**
+ * Garantía del objeto (2026-12-02, diagnóstico en el servidor).
+ *
+ * La regla fija reordena lo que el modelo devuelve, pero no puede
+ * resucitar lo que el modelo descartó: en el servidor el filtro
+ * devolvió 5 candidatos y NINGUNO era de CMM (L17-20, S9-11, S2-6,
+ * L2-188, S5-7), así que no había nada que promover — en local el mismo
+ * código devolvió 6 códigos CMM. Cada Ollama decide distinto.
+ * Esta garantía cierra ese hueco: si la lista elegida no trae ningún
+ * candidato que mencione el objeto pero el pool sí trae al menos uno,
+ * se mete primero el mejor del pool (el primero en el orden mezclado,
+ * que ya viene ordenado por relevancia/similitud) y se suelta el último
+ * para no pasar de 8. Si la lista ya trae al menos uno, o el pool no
+ * trae ninguno, o no hay objeto, no toca nada.
+ * Función pura (sin BD ni IA), para poder probarla en CLI.
+ */
+function asegurarCandidatoObjeto(array $mejores, array $resultados, array $objetos) {
+    if (empty($objetos) || empty($mejores) || empty($resultados)) return $mejores;
+    foreach ($mejores as $fila) {
+        if (descripcionMencionaObjeto($fila['descripcion'] ?? '', $objetos)) return $mejores;
+    }
+    foreach ($resultados as $fila) {
+        if (descripcionMencionaObjeto($fila['descripcion'] ?? '', $objetos)) {
+            array_unshift($mejores, $fila);
+            if (count($mejores) > 8) array_pop($mejores);
+            return $mejores;
+        }
+    }
+    return $mejores;
 }
 
 function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = null) {
@@ -153,6 +196,13 @@ function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = 
     // aquí para que la regla fija aplique también al retorno temprano por
     // bandera de abajo, no solo al camino del modelo.
     $objetos = filtrarObjetosBusqueda($busqueda_usuario, $accion);
+    // Garantía del objeto (2026-12-02): el pool se ordena por objeto
+    // ANTES de mandárselo al modelo, para que vea primero los candidatos
+    // del equipo buscado (el modelo tiende a favorecer los primeros) y
+    // para que el respaldo y el retorno por bandera también empiecen por
+    // ellos. Reordenamiento estable: dentro de cada grupo se conserva el
+    // orden mezclado (similitud/relevancia).
+    $resultados_sql = ordenarPorObjetoBuscado($resultados_sql, $objetos);
     // R1: sin acción, si SQL arrojó 8 o menos resultados no gastamos
     // tiempo en IA. CON acción (p. ej. 'calibracion'), el filtro corre
     // aunque haya pocos candidatos: es el que debe descartar las
@@ -167,7 +217,8 @@ function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = 
     // con prioridad de acción — sin llamar a Ollama. RIESGO: debilita
     // R1; una acción distinta podría colarse cuando se pidió calibrar.
     if (($accion === null || OLLAMA_FILTRO_SALTAR_CON_ACCION) && count($resultados_sql) <= 8) {
-        return ordenarPorObjetoBuscado(array_slice($resultados_sql, 0, 8), $objetos);
+        $mejores = array_slice($resultados_sql, 0, 8);
+        return ordenarPorObjetoBuscado(asegurarCandidatoObjeto($mejores, $resultados_sql, $objetos), $objetos);
     }
 
     // 1. Preparamos un mapa para la IA (incluyendo el precio promedio)
@@ -256,8 +307,10 @@ $linea_accion$linea_objeto
             if (count($resultados_finales) > 0) {
                 // Regla fija del objeto: el orden del modelo se respeta
                 // dentro de cada grupo, pero los que mencionan el equipo
-                // quedan antes que los que no.
-                return ordenarPorObjetoBuscado($resultados_finales, $objetos);
+                // quedan antes que los que no. Garantía: si el modelo no
+                // dejó ningún código del equipo, se mete el mejor del pool
+                // (ver asegurarCandidatoObjeto).
+                return ordenarPorObjetoBuscado(asegurarCandidatoObjeto($resultados_finales, $resultados_sql, $objetos), $objetos);
             }
         }
     }
@@ -265,8 +318,10 @@ $linea_accion$linea_objeto
     // Fallback: si Ollama no responde o falla, regresamos los 8 primeros
     // de la lista que ya viene ordenada por relevancia (R1), no los más
     // frecuentes: ahí las calibraciones ya van antes que las revisiones.
-    // La regla fija del objeto aplica también aquí.
-    return ordenarPorObjetoBuscado(array_slice($resultados_sql, 0, 8), $objetos);
+    // La regla fija del objeto aplica también aquí, y la garantía mete el
+    // mejor del pool si los 8 primeros no trajeran ningún código del equipo.
+    $mejores = array_slice($resultados_sql, 0, 8);
+    return ordenarPorObjetoBuscado(asegurarCandidatoObjeto($mejores, $resultados_sql, $objetos), $objetos);
 }
 
 /**
