@@ -131,8 +131,17 @@ function buscarSemanticamente($busqueda, $conn, $idclte = null, $top_n = 10, $um
 
         // Stream the table: buffering every JSON vector can exceed PHP's
         // memory limit once the embeddings table grows.
+        // Solo códigos activos en el tarifario: la búsqueda SQL ya los
+        // exige (t.STATUS = 'ACTIVE') y sin este JOIN un código dado de
+        // baja (o que nunca estuvo en el tarifario) se colaba por vía
+        // semántica y mezclarCandidatos() lo ponía primero (caso S12-50
+        // para "calibración de cmm": 1 renglón en el histórico, sin fila
+        // en tarifario, con embedding). Se filtra ANTES de calcular
+        // similitud, igual que el filtro de cliente, para no gastar el
+        // top_n en códigos que no se pueden cotizar.
         $res = $conn->query(
-            "SELECT cdmess, descripcion, embedding FROM embeddings_historial",
+            "SELECT e.cdmess, e.descripcion, e.embedding FROM embeddings_historial e
+             INNER JOIN tarifario t ON e.cdmess = t.CDMESS AND t.STATUS = 'ACTIVE'",
             MYSQLI_USE_RESULT
         );
         if (!$res) return [];
