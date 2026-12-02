@@ -116,9 +116,43 @@ function filtrarObjetosBusqueda($busqueda_usuario, $accion = null) {
     return $objetos;
 }
 
+/**
+ * Regla fija del objeto (2026-12-02, caso L2-30/L17-20 para "calibración de cmm").
+ *
+ * El prompt con la línea del objeto no bastó: con el código nuevo ya
+ * corriendo (tras reiniciar Apache y limpiar OPcache), el filtro siguió
+ * poniendo primero una calibración de otro equipo (primero el L2-30,
+ * luego el L17-20 "Servicio de Calibración"). El modelo decide y la
+ * línea es solo una sugerencia. Esta regla no depende de él: reordena de
+ * forma estable para que los candidatos cuya descripción mencione al
+ * menos un token del objeto queden antes que los que no lo mencionan,
+ * conservando el orden relativo dentro de cada grupo (el orden del modelo
+ * o del SQL). Sin objetos (búsqueda sin equipo) no cambia nada.
+ * Función pura (sin BD ni IA), para poder probarla en CLI.
+ */
+function ordenarPorObjetoBuscado(array $resultados, array $objetos) {
+    if (empty($objetos) || empty($resultados)) return $resultados;
+    if (!function_exists('normalizarTextoPlano')) return $resultados;
+    $con = [];
+    $sin = [];
+    foreach ($resultados as $fila) {
+        $desc_norm = normalizarTextoPlano($fila['descripcion'] ?? '');
+        $menciona = false;
+        foreach ($objetos as $token) {
+            if ($token !== '' && strpos($desc_norm, $token) !== false) { $menciona = true; break; }
+        }
+        if ($menciona) $con[] = $fila; else $sin[] = $fila;
+    }
+    return array_merge($con, $sin);
+}
+
 function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = null) {
     // El marcador se resetea en cada entrada (ver $GLOBALS arriba).
     $GLOBALS['filtro_ollama_aplicado'] = false;
+    // Objetos del equipo buscado (ver filtrarObjetosBusqueda): se calculan
+    // aquí para que la regla fija aplique también al retorno temprano por
+    // bandera de abajo, no solo al camino del modelo.
+    $objetos = filtrarObjetosBusqueda($busqueda_usuario, $accion);
     // R1: sin acción, si SQL arrojó 8 o menos resultados no gastamos
     // tiempo en IA. CON acción (p. ej. 'calibracion'), el filtro corre
     // aunque haya pocos candidatos: es el que debe descartar las
@@ -133,7 +167,7 @@ function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = 
     // con prioridad de acción — sin llamar a Ollama. RIESGO: debilita
     // R1; una acción distinta podría colarse cuando se pidió calibrar.
     if (($accion === null || OLLAMA_FILTRO_SALTAR_CON_ACCION) && count($resultados_sql) <= 8) {
-        return array_slice($resultados_sql, 0, 8);
+        return ordenarPorObjetoBuscado(array_slice($resultados_sql, 0, 8), $objetos);
     }
 
     // 1. Preparamos un mapa para la IA (incluyendo el precio promedio)
@@ -167,7 +201,6 @@ function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = 
     // frase de la instrucción 1 (para no referenciar algo que no está).
     $linea_objeto = '';
     $frase_objeto = '';
-    $objetos = filtrarObjetosBusqueda($busqueda_usuario, $accion);
     if (!empty($objetos)) {
         $objetos_txt = implode(', ', array_map(static function ($t) { return "'$t'"; }, $objetos));
         $linea_objeto = "\n    EQUIPO/OBJETO BUSCADO: $objetos_txt. Prioriza las opciones cuya descripción mencione ese equipo u objeto; una calibración de otro equipo no es la mejor opción aunque su precio parezca coherente. Si NINGUNA opción lo menciona, devuelve las más cercanas y lo indicas en tu criterio.\n";
@@ -221,7 +254,10 @@ $linea_accion$linea_objeto
             }
 
             if (count($resultados_finales) > 0) {
-                return $resultados_finales;
+                // Regla fija del objeto: el orden del modelo se respeta
+                // dentro de cada grupo, pero los que mencionan el equipo
+                // quedan antes que los que no.
+                return ordenarPorObjetoBuscado($resultados_finales, $objetos);
             }
         }
     }
@@ -229,7 +265,8 @@ $linea_accion$linea_objeto
     // Fallback: si Ollama no responde o falla, regresamos los 8 primeros
     // de la lista que ya viene ordenada por relevancia (R1), no los más
     // frecuentes: ahí las calibraciones ya van antes que las revisiones.
-    return array_slice($resultados_sql, 0, 8);
+    // La regla fija del objeto aplica también aquí.
+    return ordenarPorObjetoBuscado(array_slice($resultados_sql, 0, 8), $objetos);
 }
 
 /**
