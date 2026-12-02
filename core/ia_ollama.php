@@ -82,6 +82,40 @@ $GLOBALS['ollama_ultimo_error'] = null;
 // para guardarlo por renglón y medir el experimento.
 $GLOBALS['filtro_ollama_aplicado'] = false;
 
+/**
+ * Objeto/equipo buscado (2026-12-02, caso L2-30 para "calibración de cmm").
+ *
+ * El filtro de Ollama solo veía la acción ("calibración") y nunca el equipo
+ * ("cmm"): para él todas las calibraciones eran iguales técnicamente y
+ * elegía por precio y descripción, así que un L2-30 ("Calibración de perno
+ * patrón", EQUIPO, 150 en relevancia) quedaba primero por encima de los
+ * códigos de CMM (170 en relevancia, p. ej. S1-250 "Calibración de CMM
+ * Contura G2"). La vía semántica sí los veía (sus embeddings dicen
+ * "Calibración de CMM..."), pero el filtro reordenaba por su cuenta.
+ *
+ * Devuelve los tokens del objeto/equipo: lo que queda de la búsqueda al
+ * quitar la acción y las palabras vacías. Mismo criterio de normalización
+ * y de palabras vacías que ordenarPorRelevancia() (core/historial.php):
+ * 'calibración de cmm' con acción 'calibracion' -> ['cmm'];
+ * 'calibración' sola -> [] (sin objeto, no se agrega línea al prompt).
+ * Función pura (sin BD ni IA), para poder probarla en CLI.
+ */
+function filtrarObjetosBusqueda($busqueda_usuario, $accion = null) {
+    if (!function_exists('normalizarTextoPlano')) return [];
+    $accion_norm = ($accion !== null && $accion !== '') ? normalizarTextoPlano($accion) : null;
+    $texto_plano = normalizarTextoPlano($busqueda_usuario);
+    $tokens = preg_split('/[^\p{L}\p{N}]+/u', $texto_plano, -1, PREG_SPLIT_NO_EMPTY);
+    if (!is_array($tokens)) return [];
+    $vacias = ['de', 'del', 'la', 'el', 'los', 'las', 'con', 'por', 'para', 'en', 'un', 'una', 'y'];
+    $objetos = [];
+    foreach ($tokens as $token) {
+        if ($token === '' || in_array($token, $vacias, true)) continue;
+        if ($accion_norm !== null && $token === $accion_norm) continue;
+        if (!in_array($token, $objetos, true)) $objetos[] = $token;
+    }
+    return $objetos;
+}
+
 function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = null) {
     // El marcador se resetea en cada entrada (ver $GLOBALS arriba).
     $GLOBALS['filtro_ollama_aplicado'] = false;
@@ -124,15 +158,31 @@ function filtrarOpcionesConOllama($busqueda_usuario, $resultados_sql, $accion = 
         $linea_accion = "\n    ACCIÓN REQUERIDA: '$accion'. Solo valen las opciones cuya descripción contenga esa acción (acepta variantes con/sin acento, p. ej. calibración/calibracion). Descarta revisión, instalación, movimiento y cualquier otra acción distinta, aunque el equipo coincida. Solo si NINGUNA opción contiene la acción, devuelve las más cercanas y lo indicas en tu criterio.\n";
     }
 
+    // Objeto/equipo buscado (2026-12-02, caso L2-30): es PRIORIDAD, no
+    // excluyente como la acción. Una descripción puede nombrar el equipo
+    // de otra forma ("máquina de medición por coordenadas" en vez de
+    // "cmm"), así que no se descarta por no traer el token literal; pero
+    // una calibración de OTRO equipo no es la mejor opción aunque su
+    // precio parezca coherente. Sin objeto no se agrega la línea ni la
+    // frase de la instrucción 1 (para no referenciar algo que no está).
+    $linea_objeto = '';
+    $frase_objeto = '';
+    $objetos = filtrarObjetosBusqueda($busqueda_usuario, $accion);
+    if (!empty($objetos)) {
+        $objetos_txt = implode(', ', array_map(static function ($t) { return "'$t'"; }, $objetos));
+        $linea_objeto = "\n    EQUIPO/OBJETO BUSCADO: $objetos_txt. Prioriza las opciones cuya descripción mencione ese equipo u objeto; una calibración de otro equipo no es la mejor opción aunque su precio parezca coherente. Si NINGUNA opción lo menciona, devuelve las más cercanas y lo indicas en tu criterio.\n";
+        $frase_objeto = " Si hay un EQUIPO/OBJETO BUSCADO arriba, dale prioridad a las opciones cuya descripción lo mencione.";
+    }
+
     $prompt = "Eres un estratega comercial y experto técnico en metrología.
     El cliente está buscando cotizar: '$busqueda_usuario'.
-$linea_accion
+$linea_accion$linea_objeto
 
     Aquí tienes el historial de candidatos encontrados con sus precios promedio en JSON:
     $json_candidatos
 
     INSTRUCCIONES DE SELECCIÓN:
-    1. Filtro Técnico: Descarta cualquier opción que no coincida con la naturaleza del equipo o servicio solicitado. Si hay una ACCIÓN REQUERIDA arriba, es excluyente: la descripción debe contener esa acción; una revisión no es una calibración, ni una instalación es un movimiento, aunque sea el mismo equipo.
+    1. Filtro Técnico: Descarta cualquier opción que no coincida con la naturaleza del equipo o servicio solicitado. Si hay una ACCIÓN REQUERIDA arriba, es excluyente: la descripción debe contener esa acción; una revisión no es una calibración, ni una instalación es un movimiento, aunque sea el mismo equipo.$frase_objeto
     2. Filtro Comercial: Evalúa la viabilidad de los precios históricos. Prioriza opciones con precios coherentes y consistentes. Si ves anomalías evidentes (precios absurdamente bajos o altos sin justificación en la descripción), penalízalos en tu elección.
     3. Criterio propio: no te limites a devolver siempre el mismo número de opciones. Si genuinamente hay 6, 7 u 8 candidatos sólidos (técnica Y comercialmente razonables), inclúyelos todos; si solo 2 o 3 son realmente defendibles, regresa solo esos. Usa tu criterio, no rellenes por rellenar.
     4. Equilibrio: Selecciona los mejores candidatos (máximo 8) que representen la oferta más sólida tanto a nivel técnico como financiero.
