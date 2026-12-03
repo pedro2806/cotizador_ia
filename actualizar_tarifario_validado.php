@@ -578,8 +578,8 @@ function asegurarColumnasTarifario($conn)
     // Incluye las columnas nuevas (IDSCOT, MODELO): si la tabla ya las
     // tiene de un intento anterior con el largo corto, aquí se corrigen.
     $ensanchar = [
-        'PRECIO' => 12, 'SUBAREA' => 60, 'AREA' => 60, 'MARCA' => 50,
-        'DESCRIPCION' => 3000, 'IDSCOT' => 100, 'MODELO' => 255,
+        'PRECIO' => 20, 'SUBAREA' => 100, 'AREA' => 100, 'MARCA' => 100,
+        'DESCRIPCION' => 3500, 'IDSCOT' => 200, 'MODELO' => 8500,
     ];
     foreach ($ensanchar as $nombre => $largo) {
         $tipo = $columnas[$nombre] ?? '';
