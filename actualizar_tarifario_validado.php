@@ -50,8 +50,9 @@
  * la carga va a una tabla de staging (tarifario_carga) y se intercambia
  * con la viva en un RENAME atómico; la tabla anterior queda guardada
  * como tarifario_respaldo. La subida adapta la tabla (agrega CDFAM,
- * CDTIPO, CDAREA, IDSCOT y MODELO; ensancha PRECIO y SUBAREA) y no
- * calcula DETALLE (ningún código la lee; queda en NULL).
+ * CDTIPO, CDAREA, IDSCOT y MODELO; ensancha PRECIO, SUBAREA, AREA,
+ * MARCA y DESCRIPCION) y no calcula DETALLE (ningún código la lee;
+ * queda en NULL).
  * ========================================================================
  */
 
@@ -530,8 +531,10 @@ function columnasCSVTarifario()
  * Columnas que el CSV trae y la tabla aún no tiene (2026-12-03, sobre
  * la tabla actual: CDMESS, PS, SUBAREA, AREA, MARCA, PRECIO, DIVISA,
  * STATUS, DESCRIPCION, DETALLE). CDFAM, CDTIPO y CDAREA vienen vacías
- * en el archivo de ejemplo, pero se crean igual para los archivos
- * completos que sí las traigan.
+ * en el archivo de ejemplo y también en el oficial, pero se crean
+ * igual para los archivos que sí las traigan. Los largos salen del
+ * archivo oficial (22,746 renglones): IDSCOT llega a 64 caracteres y
+ * MODELO a 175, así que van con holgura (100 y 255).
  */
 function columnasNuevasTarifario()
 {
@@ -539,20 +542,23 @@ function columnasNuevasTarifario()
         'CDFAM' => 'CDFAM VARCHAR(20) NULL',
         'CDTIPO' => 'CDTIPO VARCHAR(20) NULL',
         'CDAREA' => 'CDAREA VARCHAR(20) NULL',
-        'IDSCOT' => 'IDSCOT VARCHAR(30) NULL',
-        'MODELO' => 'MODELO VARCHAR(100) NULL',
+        'IDSCOT' => 'IDSCOT VARCHAR(100) NULL',
+        'MODELO' => 'MODELO VARCHAR(255) NULL',
     ];
 }
 
 /**
  * Asegura que tarifario tenga las columnas del CSV (ALTER idempotente:
- * solo agrega las que faltan y solo ensancha PRECIO y SUBAREA si les
- * falta largo). PRECIO hoy es varchar(8) y el archivo de ejemplo ya
- * llega justo al límite ('14462.00' son 8 caracteres); SUBAREA es
- * varchar(37) y el ejemplo también llega a 37. El refresco lee PRECIO
- * como número (is_numeric + (float)), así que ensanchar el varchar no
- * le afecta. Devuelve la lista de cambios aplicados (vacía si la tabla
- * ya estaba completa).
+ * solo agrega las que faltan y solo ensancha las que les falta largo).
+ * Los largos salen del archivo oficial (22,746 renglones, medido
+ * 2026-12-03): PRECIO llega a 10 caracteres ('2420884.00'), SUBAREA
+ * a 37, AREA (AREASCOT) a 35, MARCA a 23, DESCRIPCION a 2,114, IDSCOT
+ * a 64 y MODELO a 175. El primer intento con el archivo oficial falló
+ * con "Data too long for column 'MODELO'" porque MODELO era
+ * VARCHAR(100); por eso los objetivos llevan holgura. El refresco lee
+ * PRECIO como número (is_numeric + (float)), así que ensanchar el
+ * varchar no le afecta. Devuelve la lista de cambios aplicados (vacía
+ * si la tabla ya estaba completa).
  */
 function asegurarColumnasTarifario($conn)
 {
@@ -569,7 +575,12 @@ function asegurarColumnasTarifario($conn)
         }
     }
     // Ensanchar solo si el largo actual es menor que el objetivo.
-    $ensanchar = ['PRECIO' => 12, 'SUBAREA' => 60];
+    // Incluye las columnas nuevas (IDSCOT, MODELO): si la tabla ya las
+    // tiene de un intento anterior con el largo corto, aquí se corrigen.
+    $ensanchar = [
+        'PRECIO' => 12, 'SUBAREA' => 60, 'AREA' => 60, 'MARCA' => 50,
+        'DESCRIPCION' => 3000, 'IDSCOT' => 100, 'MODELO' => 255,
+    ];
     foreach ($ensanchar as $nombre => $largo) {
         $tipo = $columnas[$nombre] ?? '';
         if (preg_match('/^varchar\((\d+)\)$/', $tipo, $m) && (int) $m[1] < $largo) {
