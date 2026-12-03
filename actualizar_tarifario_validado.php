@@ -43,6 +43,15 @@
  * Uso: abrir esta página con sesión activa (misma protección que el
  * monitor y el cargador). Volver a correrlo sin cambios no reescribe
  * nada (idempotente).
+ *
+ * SUBIDA DEL TARIFARIO POR CSV (2026-12-03): segunda sección de esta
+ * misma página, con un input file y el botón "Actualizar tarifario".
+ * Reemplaza el tarifario completo desde un CSV con todos los códigos:
+ * la carga va a una tabla de staging (tarifario_carga) y se intercambia
+ * con la viva en un RENAME atómico; la tabla anterior queda guardada
+ * como tarifario_respaldo. La subida adapta la tabla (agrega CDFAM,
+ * CDTIPO, CDAREA, IDSCOT y MODELO; ensancha PRECIO y SUBAREA) y no
+ * calcula DETALLE (ningún código la lee; queda en NULL).
  * ========================================================================
  */
 
@@ -466,6 +475,322 @@ function formatoTipoCambio($valor)
 }
 
 // ========================================================================
+// SUBIDA DEL TARIFARIO POR CSV (2026-12-03)
+// ========================================================================
+// Sección nueva en esta misma página (la opción de refresco de arriba
+// no cambia): un formulario con un input file y el botón "Actualizar
+// tarifario" que reemplaza el tarifario completo desde un CSV con todos
+// los códigos (el DimTarifario). Al subirlo se borra todo y se vuelve
+// a agregar: la carga va a una tabla de staging y, si todo sale bien,
+// se intercambia con la viva en un RENAME atómico; la tabla anterior
+// queda guardada como tarifario_respaldo. Si algo falla antes del
+// intercambio, la tabla viva no se toca.
+//
+// La tabla tarifario es MyISAM (sin transacciones), así que el
+// reemplazo NO se hace con DELETE + INSERT en transacción: un fallo a
+// mitad dejaría la tabla medio vacía. El intercambio por RENAME es la
+// forma segura en MyISAM.
+//
+// DETALLE: la columna existe en la tabla pero ningún código del repo
+// la lee (verificado en todo master 2026-12-03); la subida no la
+// calcula y queda en NULL. En las 2 filas de muestra del dump,
+// DETALLE era el SUBAREA en mayúsculas, por si algún día se quiere
+// reconstruir.
+// ========================================================================
+
+/**
+ * Columnas del CSV y su correspondencia con la tabla tarifario.
+ * La búsqueda es por nombre de encabezado (no por posición), así que
+ * el orden de las columnas del archivo no importa. 'DESCRIPC' se
+ * acepta como alias de 'DESCRIPCION' (así venía en una versión vieja
+ * del listado).
+ */
+function columnasCSVTarifario()
+{
+    return [
+        'CDMESS' => 'CDMESS',
+        'P-S' => 'PS',
+        'CDFAM' => 'CDFAM',
+        'CDTIPO' => 'CDTIPO',
+        'CDAREA' => 'CDAREA',
+        'SUBAREA' => 'SUBAREA',
+        'IDSCOT' => 'IDSCOT',
+        'AREASCOT' => 'AREA',
+        'MARCA' => 'MARCA',
+        'PRECIO' => 'PRECIO',
+        'DIVISA' => 'DIVISA',
+        'STATUS' => 'STATUS',
+        'DESCRIPCION' => 'DESCRIPCION',
+        'DESCRIPC' => 'DESCRIPCION',
+        'MODELO' => 'MODELO',
+    ];
+}
+
+/**
+ * Columnas que el CSV trae y la tabla aún no tiene (2026-12-03, sobre
+ * la tabla actual: CDMESS, PS, SUBAREA, AREA, MARCA, PRECIO, DIVISA,
+ * STATUS, DESCRIPCION, DETALLE). CDFAM, CDTIPO y CDAREA vienen vacías
+ * en el archivo de ejemplo, pero se crean igual para los archivos
+ * completos que sí las traigan.
+ */
+function columnasNuevasTarifario()
+{
+    return [
+        'CDFAM' => 'CDFAM VARCHAR(20) NULL',
+        'CDTIPO' => 'CDTIPO VARCHAR(20) NULL',
+        'CDAREA' => 'CDAREA VARCHAR(20) NULL',
+        'IDSCOT' => 'IDSCOT VARCHAR(30) NULL',
+        'MODELO' => 'MODELO VARCHAR(100) NULL',
+    ];
+}
+
+/**
+ * Asegura que tarifario tenga las columnas del CSV (ALTER idempotente:
+ * solo agrega las que faltan y solo ensancha PRECIO y SUBAREA si les
+ * falta largo). PRECIO hoy es varchar(8) y el archivo de ejemplo ya
+ * llega justo al límite ('14462.00' son 8 caracteres); SUBAREA es
+ * varchar(37) y el ejemplo también llega a 37. El refresco lee PRECIO
+ * como número (is_numeric + (float)), así que ensanchar el varchar no
+ * le afecta. Devuelve la lista de cambios aplicados (vacía si la tabla
+ * ya estaba completa).
+ */
+function asegurarColumnasTarifario($conn)
+{
+    $res = $conn->query('SHOW COLUMNS FROM tarifario');
+    $columnas = [];
+    foreach ($res ? $res->fetch_all(MYSQLI_ASSOC) : [] as $fila) {
+        $columnas[strtoupper((string) ($fila['Field'] ?? ''))] = strtolower((string) ($fila['Type'] ?? ''));
+    }
+    $cambios = [];
+    foreach (columnasNuevasTarifario() as $nombre => $definicion) {
+        if (!isset($columnas[$nombre])) {
+            $conn->query('ALTER TABLE tarifario ADD COLUMN ' . $definicion);
+            $cambios[] = 'se agregó la columna ' . $nombre;
+        }
+    }
+    // Ensanchar solo si el largo actual es menor que el objetivo.
+    $ensanchar = ['PRECIO' => 12, 'SUBAREA' => 60];
+    foreach ($ensanchar as $nombre => $largo) {
+        $tipo = $columnas[$nombre] ?? '';
+        if (preg_match('/^varchar\((\d+)\)$/', $tipo, $m) && (int) $m[1] < $largo) {
+            $conn->query('ALTER TABLE tarifario MODIFY COLUMN ' . $nombre . ' VARCHAR(' . $largo . ') NULL');
+            $cambios[] = 'se ensanchó ' . $nombre . ' a VARCHAR(' . $largo . ')';
+        }
+    }
+    return $cambios;
+}
+
+/**
+ * Parsea el CSV del tarifario y valida sus renglones. Función pura de
+ * archivo (sin BD), para poder probarla en CLI.
+ *
+ * El archivo es UTF-8 con BOM, separado por comas y con campos entre
+ * comillas (fgetcsv). Las columnas se buscan por encabezado, no por
+ * posición. El encabezado debe traer CDMESS; las demás columnas que
+ * falten quedan en NULL.
+ *
+ * Un renglón es válido si trae CDMESS no vacío, sin duplicar otro
+ * renglón del mismo archivo, y PRECIO numérico (se acepta coma decimal
+ * "17,20"). STATUS vacío se toma como 'ACTIVE'. Los renglones
+ * inválidos se descartan y se listan en 'errores' con su número de
+ * línea, sin abortar el resto del archivo.
+ *
+ * @return array ['filas' => [fila por columna de BD], 'errores' =>
+ *               [['linea'=>, 'cdmess'=>, 'motivo'=>]], 'leidas' => int]
+ * @throws InvalidArgumentException si el archivo no se puede leer, no
+ *               trae encabezado o no trae la columna CDMESS.
+ */
+function parsearCSVTarifario($ruta)
+{
+    $h = @fopen($ruta, 'r');
+    if ($h === false) {
+        throw new InvalidArgumentException('No se pudo leer el archivo CSV.');
+    }
+    try {
+        $encabezado = fgetcsv($h, 0, ',', '"', '\\');
+        if ($encabezado === false || $encabezado === [null]) {
+            throw new InvalidArgumentException('El archivo está vacío o no trae encabezado.');
+        }
+        // BOM UTF-8 al inicio del primer encabezado.
+        if (isset($encabezado[0]) && str_starts_with((string) $encabezado[0], "\xEF\xBB\xBF")) {
+            $encabezado[0] = substr((string) $encabezado[0], 3);
+        }
+        $mapa = columnasCSVTarifario();
+        $indices = [];
+        foreach ($encabezado as $i => $celda) {
+            $nombre = strtoupper(trim((string) $celda));
+            if ($nombre === '' || !isset($mapa[$nombre])) {
+                continue;
+            }
+            // Si el archivo trae DESCRIPCION y DESCRIPC, manda la primera.
+            if (!isset($indices[$mapa[$nombre]])) {
+                $indices[$mapa[$nombre]] = $i;
+            }
+        }
+        if (!isset($indices['CDMESS'])) {
+            throw new InvalidArgumentException('El CSV no trae la columna CDMESS.');
+        }
+
+        $filas = [];
+        $errores = [];
+        $vistos = [];
+        $leidas = 0;
+        $linea = 1; // La 1 es el encabezado.
+        while (($datos = fgetcsv($h, 0, ',', '"', '\\')) !== false) {
+            $linea++;
+            // Línea en blanco (solo el salto): se ignora sin contar.
+            $todosVacios = true;
+            foreach ($datos as $celda) {
+                if (trim((string) $celda) !== '') {
+                    $todosVacios = false;
+                    break;
+                }
+            }
+            if ($todosVacios) {
+                continue;
+            }
+            $leidas++;
+            $fila = [];
+            foreach ($mapa as $columnaCsv => $columnaBd) {
+                if ($columnaCsv === 'DESCRIPC') {
+                    continue; // Alias: ya se resolvió en $indices.
+                }
+                $idx = $indices[$columnaBd] ?? null;
+                $valor = ($idx !== null && isset($datos[$idx])) ? trim((string) $datos[$idx]) : '';
+                $fila[$columnaBd] = ($valor === '') ? null : $valor;
+            }
+            $cdmess = trim((string) ($fila['CDMESS'] ?? ''));
+            if ($cdmess === '') {
+                $errores[] = ['linea' => $linea, 'cdmess' => '(sin código)', 'motivo' => 'CDMESS vacío'];
+                continue;
+            }
+            if (isset($vistos[$cdmess])) {
+                $errores[] = ['linea' => $linea, 'cdmess' => $cdmess, 'motivo' => 'código duplicado en el archivo'];
+                continue;
+            }
+            $vistos[$cdmess] = true;
+            $precio = (string) ($fila['PRECIO'] ?? '');
+            // Coma decimal ("17,20") si no trae punto.
+            if ($precio !== '' && strpos($precio, ',') !== false && strpos($precio, '.') === false) {
+                $precio = str_replace(',', '.', $precio);
+            }
+            if ($precio === '' || !is_numeric($precio)) {
+                $errores[] = ['linea' => $linea, 'cdmess' => $cdmess, 'motivo' => 'PRECIO inválido (' . ($precio === '' ? 'vacío' : $precio) . ')'];
+                continue;
+            }
+            $fila['PRECIO'] = $precio;
+            $fila['CDMESS'] = $cdmess;
+            $status = trim((string) ($fila['STATUS'] ?? ''));
+            $fila['STATUS'] = ($status === '') ? 'ACTIVE' : strtoupper($status);
+            $divisa = trim((string) ($fila['DIVISA'] ?? ''));
+            $fila['DIVISA'] = ($divisa === '') ? null : strtoupper($divisa);
+            $filas[] = $fila;
+        }
+        return ['filas' => $filas, 'errores' => $errores, 'leidas' => $leidas];
+    } finally {
+        fclose($h);
+    }
+}
+
+/**
+ * Reemplaza el tarifario completo desde un CSV (staging + intercambio
+ * atómico por RENAME). La opción de refresco del validado no se toca:
+ * después de subir un tarifario nuevo hay que correr el refresco de
+ * arriba si cambiaron precios o códigos.
+ *
+ * @param object $conn        Conexión mysqli (o compatible en pruebas).
+ * @param string $rutaArchivo Ruta del CSV ya subido (tmp_name).
+ * @return array Reporte: leidas, cargadas, errores (lista de
+ *               ['linea','cdmess','motivo']), columnas_agregadas
+ *               (lista de cambios), total (renglones en tarifario
+ *               tras el intercambio), respaldo (true si la tabla
+ *               anterior quedó en tarifario_respaldo).
+ * @throws InvalidArgumentException si el archivo no trae renglones
+ *               válidos. Si algo falla antes del intercambio, la tabla
+ *               viva queda intacta.
+ */
+function actualizarTarifarioDesdeCSV($conn, $rutaArchivo)
+{
+    $parseo = parsearCSVTarifario($rutaArchivo);
+    $filas = $parseo['filas'];
+    if ($filas === []) {
+        throw new InvalidArgumentException(
+            'El archivo no trae renglones válidos para cargar: revisa los errores del reporte.'
+        );
+    }
+    $reporte = [
+        'leidas' => $parseo['leidas'],
+        'cargadas' => 0,
+        'errores' => $parseo['errores'],
+        'columnas_agregadas' => [],
+        'total' => 0,
+        'respaldo' => false,
+    ];
+
+    // 1. Columnas nuevas en la tabla viva (la staging las hereda con
+    //    el LIKE de abajo). No toca datos.
+    $reporte['columnas_agregadas'] = asegurarColumnasTarifario($conn);
+
+    // 2. Carga a la tabla de staging (se vacía en cada subida).
+    $conn->query('CREATE TABLE IF NOT EXISTS tarifario_carga LIKE tarifario');
+    $conn->query('TRUNCATE TABLE tarifario_carga');
+    $stmt = $conn->prepare(
+        'INSERT INTO tarifario_carga (CDMESS, PS, CDFAM, CDTIPO, CDAREA, SUBAREA, IDSCOT, AREA, MARCA, PRECIO, DIVISA, STATUS, DESCRIPCION, MODELO) ' .
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    try {
+        foreach ($filas as $f) {
+            $cdmess = $f['CDMESS'];
+            $ps = $f['PS'];
+            $cdfam = $f['CDFAM'];
+            $cdtipo = $f['CDTIPO'];
+            $cdarea = $f['CDAREA'];
+            $subarea = $f['SUBAREA'];
+            $idscot = $f['IDSCOT'];
+            $area = $f['AREA'];
+            $marca = $f['MARCA'];
+            $precio = $f['PRECIO'];
+            $divisa = $f['DIVISA'];
+            $status = $f['STATUS'];
+            $descripcion = $f['DESCRIPCION'];
+            $modelo = $f['MODELO'];
+            // bind_param exige referencias: se pasan variables, no
+            // expresiones (en PHP 8 un cast directo truena).
+            $stmt->bind_param(
+                'ssssssssssssss',
+                $cdmess, $ps, $cdfam, $cdtipo, $cdarea, $subarea, $idscot,
+                $area, $marca, $precio, $divisa, $status, $descripcion, $modelo
+            );
+            if (!$stmt->execute()) {
+                throw new RuntimeException(
+                    'No se pudo cargar el código ' . $cdmess . ': ' . $stmt->error
+                );
+            }
+            $reporte['cargadas']++;
+        }
+    } finally {
+        $stmt->close();
+    }
+
+    // 3. Intercambio atómico: la tabla viva pasa a ser el respaldo y
+    //    la staging pasa a ser la viva. Si algo falló antes de aquí,
+    //    la viva sigue intacta.
+    $conn->query('DROP TABLE IF EXISTS tarifario_respaldo');
+    $conn->query('RENAME TABLE tarifario TO tarifario_respaldo, tarifario_carga TO tarifario');
+    $reporte['respaldo'] = true;
+
+    // 4. Total en la tabla nueva.
+    $stmt = $conn->prepare('SELECT COUNT(*) AS total FROM tarifario');
+    $stmt->execute();
+    $res = $stmt->get_result();
+    $fila = $res ? $res->fetch_assoc() : null;
+    $reporte['total'] = (int) ($fila['total'] ?? 0);
+    $stmt->close();
+
+    return $reporte;
+}
+
+// ========================================================================
 // ENTRADA WEB (en CLI el archivo solo define las funciones, para pruebas).
 // ========================================================================
 if (php_sapi_name() !== 'cli') {
@@ -490,7 +815,9 @@ if (php_sapi_name() !== 'cli') {
     }
 
     $error = null;
+    $errorAccion = null;
     $reporte = null;
+    $reporteSubida = null;
     // Valores del formulario: lo tecleado en el POST si lo hubo, si no
     // los últimos tipos guardados (o vacío si nunca se ha refrescado).
     $tipoMxnForm = '';
@@ -509,32 +836,58 @@ if (php_sapi_name() !== 'cli') {
         $tipoEurForm = formatoTipoCambio($guardados['EUR_USD']);
 
         if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
-            $tipoMxnForm = trim((string) ($_POST['tipo_mxn_usd'] ?? ''));
-            $tipoEurForm = trim((string) ($_POST['tipo_eur_usd'] ?? ''));
-            $areasForm = (string) ($_POST['areas_validadas'] ?? '');
-            $tipoMxnUsd = normalizarTipoCambio($tipoMxnForm);
-            $tipoEurUsd = normalizarTipoCambio($tipoEurForm);
-            if ($tipoMxnUsd === null || $tipoEurUsd === null) {
-                throw new InvalidArgumentException(
-                    'Teclea los dos tipos de cambio con el valor del día: deben ser números mayores que 0.'
-                );
+            // Dos formularios en la misma página: el de refresco (el de
+            // siempre) y el de subida del CSV (nuevo). Sin 'accion'
+            // (página vieja en caché) se asume el refresco.
+            $accion = (string) ($_POST['accion'] ?? 'refrescar');
+            if ($accion === 'subir_tarifario') {
+                $errorAccion = 'subir_tarifario';
+                $archivo = $_FILES['archivo_tarifario'] ?? null;
+                if ($archivo === null || ($archivo['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                    throw new InvalidArgumentException(
+                        'No se recibió el archivo CSV: elige el archivo del tarifario y vuelve a intentarlo.'
+                    );
+                }
+                if ((int) ($archivo['size'] ?? 0) <= 0) {
+                    throw new InvalidArgumentException('El archivo CSV está vacío.');
+                }
+                if ((int) $archivo['size'] > 10 * 1024 * 1024) {
+                    throw new InvalidArgumentException('El archivo CSV es demasiado grande (máximo 10 MB).');
+                }
+                $extension = strtolower((string) pathinfo((string) ($archivo['name'] ?? ''), PATHINFO_EXTENSION));
+                if ($extension !== 'csv') {
+                    throw new InvalidArgumentException('El archivo debe ser un CSV (.csv).');
+                }
+                $reporteSubida = actualizarTarifarioDesdeCSV($conn, (string) $archivo['tmp_name']);
+            } else {
+                $errorAccion = 'refrescar';
+                $tipoMxnForm = trim((string) ($_POST['tipo_mxn_usd'] ?? ''));
+                $tipoEurForm = trim((string) ($_POST['tipo_eur_usd'] ?? ''));
+                $areasForm = (string) ($_POST['areas_validadas'] ?? '');
+                $tipoMxnUsd = normalizarTipoCambio($tipoMxnForm);
+                $tipoEurUsd = normalizarTipoCambio($tipoEurForm);
+                if ($tipoMxnUsd === null || $tipoEurUsd === null) {
+                    throw new InvalidArgumentException(
+                        'Teclea los dos tipos de cambio con el valor del día: deben ser números mayores que 0.'
+                    );
+                }
+                $areas = normalizarAreasTextarea($areasForm);
+                if ($areas === []) {
+                    throw new InvalidArgumentException(
+                        'Agrega al menos un área validada en el textarea: no se puede refrescar sin áreas.'
+                    );
+                }
+                $reporte = refrescarTarifarioValidado($conn, $tipoMxnUsd, $tipoEurUsd, $areas);
+                // Solo se guardan los tipos de un refresco exitoso: el
+                // próximo formulario se pre-llena con estos.
+                guardarTiposCambio($conn, $tipoMxnUsd, $tipoEurUsd);
+                $tipoMxnForm = formatoTipoCambio($tipoMxnUsd);
+                $tipoEurForm = formatoTipoCambio($tipoEurUsd);
+                $areasForm = implode("\n", $areas);
             }
-            $areas = normalizarAreasTextarea($areasForm);
-            if ($areas === []) {
-                throw new InvalidArgumentException(
-                    'Agrega al menos un área validada en el textarea: no se puede refrescar sin áreas.'
-                );
-            }
-            $reporte = refrescarTarifarioValidado($conn, $tipoMxnUsd, $tipoEurUsd, $areas);
-            // Solo se guardan los tipos de un refresco exitoso: el
-            // próximo formulario se pre-llena con estos.
-            guardarTiposCambio($conn, $tipoMxnUsd, $tipoEurUsd);
-            $tipoMxnForm = formatoTipoCambio($tipoMxnUsd);
-            $tipoEurForm = formatoTipoCambio($tipoEurUsd);
-            $areasForm = implode("\n", $areas);
         }
     } catch (Throwable $e) {
-        error_log('Refresco tarifario_validado: ' . $e->getMessage());
+        error_log(($errorAccion === 'subir_tarifario' ? 'Subida tarifario CSV: ' : 'Refresco tarifario_validado: ') . $e->getMessage());
         $error = $e->getMessage();
     }
     ?>
@@ -552,11 +905,12 @@ if (php_sapi_name() !== 'cli') {
         <h1 class="h4 mb-3">Actualizar tarifario validado</h1>
         <?php if ($error !== null): ?>
             <div class="alert alert-danger" role="alert">
-                <strong>No se pudo refrescar.</strong><br>
+                <strong><?php echo ($errorAccion === 'subir_tarifario') ? 'No se pudo subir el tarifario.' : 'No se pudo refrescar.'; ?></strong><br>
                 <?php echo htmlspecialchars($error, ENT_QUOTES, 'UTF-8'); ?>
             </div>
         <?php endif; ?>
         <form method="post" class="card card-body bg-white mb-4">
+            <input type="hidden" name="accion" value="refrescar">
             <div class="mb-3">
                 <label for="tipo_mxn_usd" class="form-label">Tipo de cambio MXN/USD (pesos por 1 dólar)</label>
                 <input type="text" inputmode="decimal" class="form-control" id="tipo_mxn_usd" name="tipo_mxn_usd"
@@ -612,6 +966,56 @@ if (php_sapi_name() !== 'cli') {
                 </table>
                 <?php if (count($reporte['omitidos']) > 100): ?>
                     <p class="text-muted">... y <?php echo count($reporte['omitidos']) - 100; ?> más.</p>
+                <?php endif; ?>
+            <?php endif; ?>
+        <?php endif; ?>
+        <h2 class="h5 mt-5">Actualizar tarifario (CSV)</h2>
+        <p class="text-muted small">Sube el archivo del tarifario con todos los códigos. Al subirlo se reemplaza el tarifario completo: la tabla actual queda guardada como respaldo (tarifario_respaldo) y la nueva pasa a ser la viva. El archivo debe ser un CSV con encabezado (CDMESS, P-S, CDFAM, CDTIPO, CDAREA, SUBAREA, IDSCOT, AREASCOT, MARCA, PRECIO, DIVISA, STATUS, DESCRIPCION, MODELO); las columnas se leen por nombre, no por posición. Si cambiaron precios o códigos, corre también el refresco de arriba para actualizar el tarifario validado.</p>
+        <form method="post" enctype="multipart/form-data" class="card card-body bg-white mb-4">
+            <input type="hidden" name="accion" value="subir_tarifario">
+            <div class="mb-3">
+                <label for="archivo_tarifario" class="form-label">Archivo CSV del tarifario</label>
+                <input type="file" class="form-control" id="archivo_tarifario" name="archivo_tarifario" accept=".csv" required>
+            </div>
+            <button type="submit" class="btn btn-primary">Actualizar tarifario</button>
+        </form>
+        <?php if ($reporteSubida !== null): ?>
+            <div class="alert alert-success" role="alert">
+                Tarifario actualizado.
+            </div>
+            <table class="table table-bordered bg-white">
+                <tbody>
+                <tr><th scope="row">Renglones leídos del archivo</th><td><?php echo (int) $reporteSubida['leidas']; ?></td></tr>
+                <tr><th scope="row">Renglones cargados</th><td><?php echo (int) $reporteSubida['cargadas']; ?></td></tr>
+                <tr><th scope="row">Renglones con error (descartados)</th><td><?php echo count($reporteSubida['errores']); ?></td></tr>
+                <tr><th scope="row">Total en tarifario</th><td><?php echo (int) $reporteSubida['total']; ?></td></tr>
+                <tr><th scope="row">Respaldo de la tabla anterior</th><td><?php echo $reporteSubida['respaldo'] ? 'Sí (tarifario_respaldo)' : 'No'; ?></td></tr>
+                </tbody>
+            </table>
+            <?php if (!empty($reporteSubida['columnas_agregadas'])): ?>
+                <h2 class="h6 mt-4">Cambios en la tabla</h2>
+                <ul class="small bg-white border rounded p-3 ps-4">
+                    <?php foreach ($reporteSubida['columnas_agregadas'] as $cambio): ?>
+                        <li><?php echo htmlspecialchars((string) $cambio, ENT_QUOTES, 'UTF-8'); ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            <?php endif; ?>
+            <?php if (!empty($reporteSubida['errores'])): ?>
+                <h2 class="h6 mt-4">Renglones descartados</h2>
+                <table class="table table-bordered table-sm bg-white">
+                    <thead><tr><th>Línea</th><th>CDMESS</th><th>Motivo</th></tr></thead>
+                    <tbody>
+                    <?php foreach (array_slice($reporteSubida['errores'], 0, 100) as $o): ?>
+                        <tr>
+                            <td><?php echo (int) $o['linea']; ?></td>
+                            <td><?php echo htmlspecialchars((string) $o['cdmess'], ENT_QUOTES, 'UTF-8'); ?></td>
+                            <td><?php echo htmlspecialchars((string) $o['motivo'], ENT_QUOTES, 'UTF-8'); ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <?php if (count($reporteSubida['errores']) > 100): ?>
+                    <p class="text-muted">... y <?php echo count($reporteSubida['errores']) - 100; ?> más.</p>
                 <?php endif; ?>
             <?php endif; ?>
         <?php endif; ?>
