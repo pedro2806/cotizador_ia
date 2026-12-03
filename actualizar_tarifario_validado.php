@@ -591,12 +591,16 @@ function asegurarColumnasTarifario($conn)
  *
  * Un renglón es válido si trae CDMESS no vacío, sin duplicar otro
  * renglón del mismo archivo, y PRECIO numérico (se acepta coma decimal
- * "17,20"). STATUS vacío se toma como 'ACTIVE'. Los renglones
+ * "17,20"). Un guion '-' o un precio negativo se pone en 0.00 y el
+ * renglón sí se carga (el refresco del validado ya omite los precios
+ * en cero); esos renglones se listan en 'precios_en_cero' con su valor
+ * original. STATUS vacío se toma como 'ACTIVE'. Los renglones
  * inválidos se descartan y se listan en 'errores' con su número de
  * línea, sin abortar el resto del archivo.
  *
  * @return array ['filas' => [fila por columna de BD], 'errores' =>
- *               [['linea'=>, 'cdmess'=>, 'motivo'=>]], 'leidas' => int]
+ *               [['linea'=>, 'cdmess'=>, 'motivo'=>]], 'precios_en_cero' =>
+ *               [['linea'=>, 'cdmess'=>, 'precio_original'=>]], 'leidas' => int]
  * @throws InvalidArgumentException si el archivo no se puede leer, no
  *               trae encabezado o no trae la columna CDMESS.
  */
@@ -633,6 +637,7 @@ function parsearCSVTarifario($ruta)
 
         $filas = [];
         $errores = [];
+        $preciosEnCero = [];
         $vistos = [];
         $leidas = 0;
         $linea = 1; // La 1 es el encabezado.
@@ -674,7 +679,14 @@ function parsearCSVTarifario($ruta)
             if ($precio !== '' && strpos($precio, ',') !== false && strpos($precio, '.') === false) {
                 $precio = str_replace(',', '.', $precio);
             }
-            if ($precio === '' || !is_numeric($precio)) {
+            // Guion o precio negativo: se pone en 0 y el renglón sí se
+            // carga (el refresco del validado ya omite los precios en
+            // cero). Se lista aparte para que se vea qué códigos venían
+            // sin precio.
+            if ($precio === '-' || (is_numeric($precio) && (float) $precio < 0)) {
+                $preciosEnCero[] = ['linea' => $linea, 'cdmess' => $cdmess, 'precio_original' => $precio];
+                $precio = '0.00';
+            } elseif ($precio === '' || !is_numeric($precio)) {
                 $errores[] = ['linea' => $linea, 'cdmess' => $cdmess, 'motivo' => 'PRECIO inválido (' . ($precio === '' ? 'vacío' : $precio) . ')'];
                 continue;
             }
@@ -686,7 +698,7 @@ function parsearCSVTarifario($ruta)
             $fila['DIVISA'] = ($divisa === '') ? null : strtoupper($divisa);
             $filas[] = $fila;
         }
-        return ['filas' => $filas, 'errores' => $errores, 'leidas' => $leidas];
+        return ['filas' => $filas, 'errores' => $errores, 'precios_en_cero' => $preciosEnCero, 'leidas' => $leidas];
     } finally {
         fclose($h);
     }
@@ -701,10 +713,12 @@ function parsearCSVTarifario($ruta)
  * @param object $conn        Conexión mysqli (o compatible en pruebas).
  * @param string $rutaArchivo Ruta del CSV ya subido (tmp_name).
  * @return array Reporte: leidas, cargadas, errores (lista de
- *               ['linea','cdmess','motivo']), columnas_agregadas
- *               (lista de cambios), total (renglones en tarifario
- *               tras el intercambio), respaldo (true si la tabla
- *               anterior quedó en tarifario_respaldo).
+ *               ['linea','cdmess','motivo']), precios_en_cero (lista de
+ *               ['linea','cdmess','precio_original'] de los renglones
+ *               que venían con guion o precio negativo y se pusieron
+ *               en 0), columnas_agregadas (lista de cambios), total
+ *               (renglones en tarifario tras el intercambio), respaldo
+ *               (true si la tabla anterior quedó en tarifario_respaldo).
  * @throws InvalidArgumentException si el archivo no trae renglones
  *               válidos. Si algo falla antes del intercambio, la tabla
  *               viva queda intacta.
@@ -722,6 +736,7 @@ function actualizarTarifarioDesdeCSV($conn, $rutaArchivo)
         'leidas' => $parseo['leidas'],
         'cargadas' => 0,
         'errores' => $parseo['errores'],
+        'precios_en_cero' => $parseo['precios_en_cero'],
         'columnas_agregadas' => [],
         'total' => 0,
         'respaldo' => false,
@@ -992,6 +1007,7 @@ if (php_sapi_name() !== 'cli') {
                 <tr><th scope="row">Renglones leídos del archivo</th><td><?php echo (int) $reporteSubida['leidas']; ?></td></tr>
                 <tr><th scope="row">Renglones cargados</th><td><?php echo (int) $reporteSubida['cargadas']; ?></td></tr>
                 <tr><th scope="row">Renglones con error (descartados)</th><td><?php echo count($reporteSubida['errores']); ?></td></tr>
+                <tr><th scope="row">Precios puestos en 0</th><td><?php echo count($reporteSubida['precios_en_cero']); ?></td></tr>
                 <tr><th scope="row">Total en tarifario</th><td><?php echo (int) $reporteSubida['total']; ?></td></tr>
                 <tr><th scope="row">Respaldo de la tabla anterior</th><td><?php echo $reporteSubida['respaldo'] ? 'Sí (tarifario_respaldo)' : 'No'; ?></td></tr>
                 </tbody>
@@ -1003,6 +1019,24 @@ if (php_sapi_name() !== 'cli') {
                         <li><?php echo htmlspecialchars((string) $cambio, ENT_QUOTES, 'UTF-8'); ?></li>
                     <?php endforeach; ?>
                 </ul>
+            <?php endif; ?>
+            <?php if (!empty($reporteSubida['precios_en_cero'])): ?>
+                <h2 class="h6 mt-4">Precios puestos en 0 (el archivo traía guion o negativo)</h2>
+                <table class="table table-bordered table-sm bg-white">
+                    <thead><tr><th>Línea</th><th>CDMESS</th><th>Precio original</th></tr></thead>
+                    <tbody>
+                    <?php foreach (array_slice($reporteSubida['precios_en_cero'], 0, 100) as $o): ?>
+                        <tr>
+                            <td><?php echo (int) $o['linea']; ?></td>
+                            <td><?php echo htmlspecialchars((string) $o['cdmess'], ENT_QUOTES, 'UTF-8'); ?></td>
+                            <td><?php echo htmlspecialchars((string) $o['precio_original'], ENT_QUOTES, 'UTF-8'); ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <?php if (count($reporteSubida['precios_en_cero']) > 100): ?>
+                    <p class="text-muted">... y <?php echo count($reporteSubida['precios_en_cero']) - 100; ?> más.</p>
+                <?php endif; ?>
             <?php endif; ?>
             <?php if (!empty($reporteSubida['errores'])): ?>
                 <h2 class="h6 mt-4">Renglones descartados</h2>
