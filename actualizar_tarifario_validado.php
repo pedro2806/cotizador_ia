@@ -572,6 +572,13 @@ function asegurarColumnasTarifario($conn)
         if (!isset($columnas[$nombre])) {
             $conn->query('ALTER TABLE tarifario ADD COLUMN ' . $definicion);
             $cambios[] = 'se agregó la columna ' . $nombre;
+            // Anotar el tipo recién creado: el ensanche de abajo debe
+            // verlo (el ADD deja IDSCOT en 100 y MODELO en 255, y el
+            // objetivo es 200/8500; sin esto el ensanche los saltaba
+            // porque no estaban en el mapa).
+            if (preg_match('/\b(varchar\(\d+\))/i', $definicion, $m)) {
+                $columnas[$nombre] = strtolower($m[1]);
+            }
         }
     }
     // Ensanchar solo si el largo actual es menor que el objetivo.
@@ -757,9 +764,14 @@ function actualizarTarifarioDesdeCSV($conn, $rutaArchivo)
     //    el LIKE de abajo). No toca datos.
     $reporte['columnas_agregadas'] = asegurarColumnasTarifario($conn);
 
-    // 2. Carga a la tabla de staging (se vacía en cada subida).
-    $conn->query('CREATE TABLE IF NOT EXISTS tarifario_carga LIKE tarifario');
-    $conn->query('TRUNCATE TABLE tarifario_carga');
+    // 2. Carga a la tabla de staging. Se recrea en cada subida (DROP +
+    //    CREATE LIKE de la viva): un intento fallido deja la staging con
+    //    la estructura vieja, y con IF NOT EXISTS nunca se corregía —
+    //    por eso en el servidor seguía el error de MODELO aunque la
+    //    tabla viva ya estaba ensanchada. La staging es desechable: se
+    //    vacía en cada subida y nada más la lee.
+    $conn->query('DROP TABLE IF EXISTS tarifario_carga');
+    $conn->query('CREATE TABLE tarifario_carga LIKE tarifario');
     $stmt = $conn->prepare(
         'INSERT INTO tarifario_carga (CDMESS, PS, CDFAM, CDTIPO, CDAREA, SUBAREA, IDSCOT, AREA, MARCA, PRECIO, DIVISA, STATUS, DESCRIPCION, MODELO) ' .
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
