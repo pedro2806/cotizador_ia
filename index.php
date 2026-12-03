@@ -491,6 +491,11 @@
             foreach ($botonesVistas as $vistaClave => $etiqueta):
             ?>
                 <button type="button" class="mx-btn-vista" onclick="location.href='<?php echo $vistaClave; ?>.php'"><?php echo htmlspecialchars($etiqueta, ENT_QUOTES, 'UTF-8'); ?></button>
+                <?php if ($vistaClave === 'historial_precios'): ?>
+                <!-- Mismo permiso: el historial de las cotizaciones que hacen los agentes
+                     (proyecto agentesIA, mismo servidor; revalida el permiso allá). -->
+                <button type="button" class="mx-btn-vista" onclick="location.href='../agentesIA/historial_agentes.php'">Historial de cotizaciones de agentes</button>
+                <?php endif; ?>
             <?php endforeach; ?>
             </div>
         </aside>
