@@ -9,6 +9,11 @@
  *   historial_precios             -> "Historial de cotizaciones"
  *   importar_v2                   -> "Importar cotizaciones (carga masiva)"
  *
+ * y un permiso de agentesIA que se administra desde aquí (2026-12-04):
+ *
+ *   replicas_agentes              -> "Réplicas a los agentes (Mis solicitudes)"
+ *                                    (sin página: va en PERMISOS_VISTAS_SIN_PAGINA)
+ *
  * El acceso se administra por noEmpleado (cookie $_COOKIE['noEmpleado']),
  * NO por id_usuario de sesión: son números distintos (Pedro: noEmpleado
  * 276, id_usuario 312; Sebastián: 523 / 495; Amram: 183 / 308 —
@@ -50,7 +55,17 @@ const PERMISOS_VISTAS = [
     'actualizar_tarifario_validado' => 'Actualizar tarifario validado',
     'historial_precios' => 'Historial de cotizaciones',
     'importar_v2' => 'Importar cotizaciones (carga masiva)',
+    // 2026-12-04: no es una vista del cotizador sino un permiso de agentesIA
+    // (escribir réplicas al agente en "Mis solicitudes"). Se administra aquí
+    // y agentesIA lo lee de permisos_vistas (agPuedeReplicar en su includes/auth.php).
+    'replicas_agentes' => 'Réplicas a los agentes (Mis solicitudes)',
 ];
+
+/**
+ * Claves de PERMISOS_VISTAS que no son una página <clave>.php: index.php no
+ * les pinta botón en el inicio (solo se administran en permisos.php).
+ */
+const PERMISOS_VISTAS_SIN_PAGINA = ['replicas_agentes'];
 
 /** ¿El noEmpleado es administrador de permisos? Sin BD (sirve en index.php). */
 function esAdminPermisos($noEmpleado)

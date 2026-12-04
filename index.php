@@ -480,6 +480,10 @@
             if ($noEmpleadoIdx > 0 && isset($conn) && $conn instanceof mysqli) {
                 try {
                     foreach (PERMISOS_VISTAS as $vistaClave => $vistaNombre) {
+                        // Permisos sin página (ej. replicas_agentes de agentesIA): sin botón.
+                        if (in_array($vistaClave, PERMISOS_VISTAS_SIN_PAGINA, true)) {
+                            continue;
+                        }
                         if (tieneAccesoVista($conn, $vistaClave, $noEmpleadoIdx)) {
                             $botonesVistas[$vistaClave] = $etiquetasBotonesVistas[$vistaClave] ?? $vistaNombre;
                         }
