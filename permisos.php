@@ -1,7 +1,8 @@
 <?php
 /**
  * ========================================================================
- * PERMISOS DE VISTAS — quién puede abrir 3 vistas del cotizador
+ * PERMISOS DE VISTAS — quién puede abrir 3 vistas del cotizador (y, desde
+ * 2026-12-04, quién puede escribir réplicas en agentesIA: replicas_agentes)
  * ========================================================================
  * Solo la ven los administradores de permisos (noEmpleado 523
  * Sebastián, 276 Pedro, 183 Amram; ver core/permisos_vistas.php).
@@ -88,7 +89,7 @@ foreach (PERMISOS_VISTAS as $clave => $nombre) {
 <main class="mx-main">
 <div class="mx-hoja">
     <h1 class="mx-hoja-titulo">Permisos de vistas</h1>
-    <p class="text-muted font-small">Cada vista solo la abre quien tenga acceso. Los administradores de permisos (Sebastián, Pedro y Amram) siempre entran y no se les puede quitar el acceso.</p>
+    <p class="text-muted font-small">Cada vista solo la abre quien tenga acceso. "Réplicas a los agentes" no es una vista: permite escribirle réplicas al agente en "Mis solicitudes" (Cotizaciones con Agentes messbook). Los administradores de permisos (Sebastián, Pedro y Amram) siempre entran y no se les puede quitar el acceso.</p>
 
     <div class="row g-3">
         <?php foreach ($vistas as $clave => $v): ?>
